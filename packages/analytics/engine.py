@@ -46,6 +46,13 @@ SCENARIOS = {
         "prior_end":     "2026-07-11",
         "label":         "Contradictory Evidence",
     },
+    "role_based_access": {
+        "current_start": "2026-07-28",
+        "current_end":   "2026-08-07",
+        "prior_start":   "2026-07-01",
+        "prior_end":     "2026-07-11",
+        "label":         "Role-Based Access",
+    },
 }
 
 
@@ -166,6 +173,22 @@ def load_data(conn: duckdb.DuckDBPyConnection) -> None:
         )
     """)
 
+    from packages.analytics.ingest.foundation import (
+        populate_dimensions,
+        populate_fulfillment_and_marketing,
+        write_dq_checks,
+        write_freshness,
+        write_lineage,
+        write_source_load_log,
+    )
+
+    populate_dimensions(conn)
+    populate_fulfillment_and_marketing(conn)
+    write_source_load_log(conn)
+    write_freshness(conn)
+    write_dq_checks(conn)
+    write_lineage(conn)
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # KPI ENGINE  — all numbers from SQL
@@ -214,31 +237,84 @@ def _kpi_complaints(conn, p_start, p_end) -> float:
     return float(tickets) / max(units, 1) * 1000
 
 
+def _kpi_otd(conn, p_start, p_end) -> float:
+    r = conn.execute(
+        """
+        SELECT COALESCE(SUM(on_time_shipments) * 1.0 / NULLIF(SUM(shipments), 0), 0)
+        FROM fact_fulfillment_daily
+        WHERE date BETWEEN ? AND ?
+        """,
+        [p_start, p_end],
+    ).fetchone()
+    return float(r[0] or 0.0)
+
+
+def _kpi_marketing(conn, p_start, p_end) -> float:
+    r = conn.execute(
+        "SELECT COALESCE(SUM(spend_usd), 0) FROM fact_marketing_daily WHERE date BETWEEN ? AND ?",
+        [p_start, p_end],
+    ).fetchone()
+    return float(r[0] or 0.0)
+
+
+KPI_FNS = {
+    "revenue": _kpi_revenue,
+    "units_sold": _kpi_units,
+    "average_selling_price": _kpi_asp,
+    "inventory_availability": _kpi_inventory,
+    "customer_complaints": _kpi_complaints,
+    "on_time_delivery": _kpi_otd,
+    "marketing_spend": _kpi_marketing,
+}
+
+
+def _contract_value(conn, contract: dict, period_start: str, period_end: str, computed: dict[str, float]) -> float:
+    from packages.contracts import execute_sql_kpi
+
+    if contract["formula_type"] == "derived":
+        derived = contract["derived_from"]
+        num = computed[derived["numerator_kpi"]]
+        den = computed[derived["denominator_kpi"]]
+        if derived["operation"] in ("divide", "ratio"):
+            return float(num / den) if den else 0.0
+        return float(num - den)
+    return execute_sql_kpi(conn, contract, period_start, period_end)
+
+
 def compute_kpis(conn, current_start, current_end, prior_start, prior_end) -> list[dict]:
-    definitions = [
-        ("revenue",               "Revenue",               "usd",   "higher_is_better", _kpi_revenue),
-        ("units_sold",            "Units Sold",             "units", "higher_is_better", _kpi_units),
-        ("average_selling_price", "Avg Selling Price",      "usd",   "higher_is_better", _kpi_asp),
-        ("inventory_availability","Inventory Availability", "pct",   "higher_is_better", _kpi_inventory),
-        ("customer_complaints",   "Customer Complaints",    "rate",  "lower_is_better",  _kpi_complaints),
-    ]
+    from packages.contracts import load_contracts
+
     results = []
-    for kpi_id, name, unit, direction, fn in definitions:
-        current = fn(conn, current_start, current_end)
-        prior   = fn(conn, prior_start, prior_end)
-        delta   = current - prior
+    current_by_id: dict[str, float] = {}
+    prior_by_id: dict[str, float] = {}
+    for contract in load_contracts():
+        kpi_id = contract["id"]
+        current = _contract_value(conn, contract, current_start, current_end, current_by_id)
+        prior = _contract_value(conn, contract, prior_start, prior_end, prior_by_id)
+        current_by_id[kpi_id] = current
+        prior_by_id[kpi_id] = prior
+        delta = current - prior
         delta_pct = (delta / prior * 100) if prior != 0 else 0.0
+        mat = contract.get("materiality", {})
         results.append({
-            "kpi_id":       kpi_id,
-            "name":         name,
-            "unit":         unit,
-            "direction":    direction,
-            "current":      round(current, 4),
-            "prior":        round(prior, 4),
-            "delta":        round(delta, 4),
-            "delta_pct":    round(delta_pct, 2),
-            "period":       f"{current_start} → {current_end}",
+            "kpi_id": kpi_id,
+            "name": contract["display_name"],
+            "unit": contract["unit"],
+            "direction": contract["direction"],
+            "current": round(current, 4),
+            "prior": round(prior, 4),
+            "delta": round(delta, 4),
+            "delta_pct": round(delta_pct, 2),
+            "period": f"{current_start} → {current_end}",
             "prior_period": f"{prior_start} → {prior_end}",
+            "grain": contract["grain"]["default"],
+            "supported_grains": contract["grain"]["supported"],
+            "freshness_sla_hours": contract["freshness_sla_hours"],
+            "owner": contract["owner"],
+            "formula_type": contract["formula_type"],
+            "contract_version": contract["version"],
+            "materiality_pct": mat.get("pct_change_threshold"),
+            "lineage_sources": contract.get("lineage", {}).get("sources", []),
         })
     return results
 
@@ -265,6 +341,10 @@ def _historical_series(conn, kpi_id, end_date, window_days=90) -> list[float]:
             v = _kpi_inventory(conn, ws.isoformat(), we.isoformat())
         elif kpi_id == "customer_complaints":
             v = _kpi_complaints(conn, ws.isoformat(), we.isoformat())
+        elif kpi_id == "on_time_delivery":
+            v = _kpi_otd(conn, ws.isoformat(), we.isoformat())
+        elif kpi_id == "marketing_spend":
+            v = _kpi_marketing(conn, ws.isoformat(), we.isoformat())
         else:
             v = 0.0
         if v > 0:
@@ -278,6 +358,8 @@ MATERIALITY = {
     "average_selling_price": {"pct": 3.0,  "abs": 2.0},
     "inventory_availability":{"pct": 3.0,  "abs": 0.02},
     "customer_complaints":   {"pct": 10.0, "abs": 0.5},
+    "on_time_delivery":      {"pct": 3.0,  "abs": 0.02},
+    "marketing_spend":       {"pct": 10.0, "abs": 5_000},
 }
 
 
@@ -470,28 +552,37 @@ def _pearson_p(r: float, n: int) -> float:
 def build_evidence(conn, current_start, current_end, prior_start, prior_end) -> list[dict]:
     evidence = []
 
-    # Top SKUs by revenue loss
+    # Top SKUs by revenue loss — joined against dim_sku for cost/margin so
+    # margin-sensitive roles have a real figure to hold back, not a
+    # hypothetical field name that never shows up in the payload.
     df = conn.execute("""
-        SELECT sku,
-            SUM(CASE WHEN date BETWEEN ? AND ? THEN net_revenue_usd ELSE 0 END) AS cur_rev,
-            SUM(CASE WHEN date BETWEEN ? AND ? THEN net_revenue_usd ELSE 0 END) AS pri_rev
-        FROM fact_sales_daily
-        WHERE date BETWEEN ? AND ?
-        GROUP BY sku
+        SELECT f.sku,
+            SUM(CASE WHEN f.date BETWEEN ? AND ? THEN f.net_revenue_usd ELSE 0 END) AS cur_rev,
+            SUM(CASE WHEN f.date BETWEEN ? AND ? THEN f.net_revenue_usd ELSE 0 END) AS pri_rev,
+            SUM(CASE WHEN f.date BETWEEN ? AND ? THEN f.units_sold ELSE 0 END)      AS cur_units,
+            MAX(d.unit_cost_usd) AS unit_cost_usd
+        FROM fact_sales_daily f
+        LEFT JOIN dim_sku d ON d.sku = f.sku
+        WHERE f.date BETWEEN ? AND ?
+        GROUP BY f.sku
         HAVING pri_rev > 0
         ORDER BY (cur_rev - pri_rev) ASC
         LIMIT 5
-    """, [current_start, current_end, prior_start, prior_end,
+    """, [current_start, current_end, prior_start, prior_end, current_start, current_end,
           prior_start, current_end]).df()
 
     for _, row in df.iterrows():
         delta = row["cur_rev"] - row["pri_rev"]
+        unit_cost = row["unit_cost_usd"] if row["unit_cost_usd"] == row["unit_cost_usd"] else 0.0
+        margin_usd = round(row["cur_rev"] - (unit_cost * row["cur_units"]), 2) if unit_cost else None
         evidence.append({
             "ev_id":     f"ev_topsku_{row['sku']}",
             "type":      "top_mover",
             "source":    "sales_warehouse",
             "finding":   f"SKU {row['sku']} revenue changed by ${delta:,.0f}",
             "value":     round(delta, 2),
+            "unit_cost_usd": round(unit_cost, 2) if unit_cost else None,
+            "margin_usd":    margin_usd,
             "method":    "sql_aggregation",
             "timestamp": current_end,
         })
@@ -672,6 +763,7 @@ ACTION_LIBRARY = {
                 "expected_impact":"Recover ~2–3% revenue within 4 weeks",
                 "confidence":    0.72,
                 "priority":      "high",
+                "monitoring_plan": "Track weekly revenue and discount depth for 4 weeks; escalate if revenue hasn't moved +1% by week 2.",
             },
         ],
         "supply_chain_manager": [
@@ -683,6 +775,7 @@ ACTION_LIBRARY = {
                 "expected_impact":"Reduce lost-sales from stockouts by ~15%",
                 "confidence":    0.78,
                 "priority":      "medium",
+                "monitoring_plan": "Review supplier lead-time variance weekly for 6 weeks; confirm stockout-driven lost sales trend down before closing out.",
             },
         ],
     },
@@ -696,6 +789,8 @@ ACTION_LIBRARY = {
                 "expected_impact":"Restore fill rate to 88%+ within 10 days",
                 "confidence":    0.84,
                 "priority":      "high",
+                "monitoring_plan": "Check fill rate daily for 10 days; alert Supply Chain if it hasn't crossed 85% by day 7.",
+                "approval_required": True,
             },
         ],
         "supply_chain_manager": [
@@ -707,6 +802,7 @@ ACTION_LIBRARY = {
                 "expected_impact":"Fill rate +6pp in affected regions within 3 days",
                 "confidence":    0.84,
                 "priority":      "high",
+                "monitoring_plan": "Re-pull fill rate by DC daily for 3 days post-transfer; confirm DC-NORTH/DC-EAST cross 85% before standing down.",
             },
             {
                 "action_id":     "act_3pl_burst",
@@ -716,6 +812,7 @@ ACTION_LIBRARY = {
                 "expected_impact":"Reduce OTD misses by ~20%",
                 "confidence":    0.76,
                 "priority":      "medium",
+                "monitoring_plan": "Track weekly complaint volume and OTD miss rate for the 30-day contract window; renew or cancel based on week-2 trend.",
             },
         ],
     },
@@ -729,6 +826,7 @@ ACTION_LIBRARY = {
                 "expected_impact":"Reduce churn risk for ~800 affected customers",
                 "confidence":    0.68,
                 "priority":      "medium",
+                "monitoring_plan": "Track repeat-purchase rate for credited customers over 60 days vs. a non-credited control group.",
             },
         ],
         "supply_chain_manager": [
@@ -740,6 +838,7 @@ ACTION_LIBRARY = {
                 "expected_impact":"OTD improvement +8pp within 7 days",
                 "confidence":    0.80,
                 "priority":      "high",
+                "monitoring_plan": "Monitor daily on-time-delivery and complaint tickets for 7 days; keep backup carrier active if OTD hasn't recovered by day 5.",
             },
         ],
     },
@@ -753,6 +852,7 @@ ACTION_LIBRARY = {
                 "expected_impact":"ASP recovery +$2–4 within 3 weeks",
                 "confidence":    0.65,
                 "priority":      "low",
+                "monitoring_plan": "Track weekly ASP and channel mix split for 3 weeks; reassess spend allocation if ASP hasn't moved by week 2.",
             },
         ],
         "supply_chain_manager": [],
@@ -770,8 +870,74 @@ def build_actions(drivers: list[dict], persona: str) -> list[dict]:
             if a["action_id"] not in seen:
                 seen.add(a["action_id"])
                 actions.append({**a, "driver_id": did, "driver_label": d["label"]})
+    actions = apply_feedback_adjustments(actions)
     actions.sort(key=lambda x: ({"high": 0, "medium": 1, "low": 2}[x["priority"]], -x["confidence"]))
     return actions
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# LEARNING FROM FEEDBACK
+# Deliberately simple: each analyst rating nudges that action's confidence a
+# small, bounded amount, persisted so it survives across requests. It won't
+# discover a new driver on its own, but a recommendation that keeps getting
+# marked "not helpful" does stop being surfaced as high-confidence, which is
+# the actual failure mode this is meant to catch — not a black-box model.
+# ─────────────────────────────────────────────────────────────────────────────
+
+_FEEDBACK_STEP = 0.03
+_FEEDBACK_CAP  = 0.15
+
+
+def _compute_feedback_adjustments(conn: duckdb.DuckDBPyConnection) -> dict[str, float]:
+    rows = conn.execute("""
+        SELECT action_taken,
+               SUM(CASE WHEN rating = 'helpful' THEN 1 ELSE 0 END) AS helpful,
+               SUM(CASE WHEN rating IN ('not_helpful', 'incorrect') THEN 1 ELSE 0 END) AS unhelpful
+        FROM feedback
+        WHERE action_taken IS NOT NULL AND action_taken != ''
+        GROUP BY action_taken
+    """).fetchall()
+    return {
+        action_id: round(max(-_FEEDBACK_CAP, min(_FEEDBACK_CAP, ((helpful or 0) - (unhelpful or 0)) * _FEEDBACK_STEP)), 3)
+        for action_id, helpful, unhelpful in rows
+    }
+
+
+def apply_feedback_adjustments(actions: list[dict]) -> list[dict]:
+    conn = get_conn()
+    adjustments = _compute_feedback_adjustments(conn)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS learned_adjustments (
+            action_id VARCHAR PRIMARY KEY, adjustment DOUBLE, updated_at TIMESTAMP DEFAULT NOW()
+        )
+    """)
+    for action_id, adj in adjustments.items():
+        conn.execute(
+            "INSERT OR REPLACE INTO learned_adjustments (action_id, adjustment, updated_at) VALUES (?,?, NOW())",
+            [action_id, adj],
+        )
+    conn.close()
+
+    out = []
+    for a in actions:
+        adj = adjustments.get(a["action_id"], 0.0)
+        item = {**a, "confidence": round(max(0.05, min(0.99, a["confidence"] + adj)), 2)}
+        if adj:
+            item["confidence_adjustment"] = adj
+        out.append(item)
+    return out
+
+
+def get_learned_adjustments() -> list[dict]:
+    conn = get_conn()
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS learned_adjustments (
+            action_id VARCHAR PRIMARY KEY, adjustment DOUBLE, updated_at TIMESTAMP DEFAULT NOW()
+        )
+    """)
+    rows = conn.execute("SELECT * FROM learned_adjustments ORDER BY updated_at DESC").df()
+    conn.close()
+    return _sanitize(rows.to_dict(orient="records"))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -820,6 +986,9 @@ def generate_narrative(persona: str, kpis: list[dict], drivers: list[dict],
     """
     api_key = os.getenv("LLM_API_KEY", "")
     if not api_key:
+        from packages.telemetry import record_llm
+
+        record_llm(model=os.getenv("LLM_MODEL", "gpt-4o-mini"), used_fallback=True)
         return _template_narrative(persona, kpis, drivers, confidence, actions)
 
     try:
@@ -855,8 +1024,28 @@ def generate_narrative(persona: str, kpis: list[dict], drivers: list[dict],
             timeout=15,
         )
         resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"].strip()
+        payload_out = resp.json()
+        usage = payload_out.get("usage") or {}
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
+        from packages.telemetry import estimate_cost_usd, record_llm
+
+        record_llm(
+            model=os.getenv("LLM_MODEL", "gpt-4o-mini"),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cost_usd=estimate_cost_usd(os.getenv("LLM_MODEL", "gpt-4o-mini"), prompt_tokens, completion_tokens),
+            latency_ms=0.0,
+            used_fallback=False,
+        )
+        return payload_out["choices"][0]["message"]["content"].strip()
     except Exception:
+        from packages.telemetry import record_llm
+
+        record_llm(
+            model=os.getenv("LLM_MODEL", "gpt-4o-mini"),
+            used_fallback=True,
+        )
         return _template_narrative(persona, kpis, drivers, confidence, actions)
 
 
@@ -878,6 +1067,10 @@ def _sanitize(obj: Any) -> Any:
 
 
 def build_insight(scenario: str, persona: str) -> dict:
+    from packages.analytics.ingest.foundation import persist_observations, write_lineage
+    from packages.analytics.rbac import shape_insight, write_audit
+    from packages.telemetry import span
+
     cfg = SCENARIOS.get(scenario, SCENARIOS["revenue_decline"])
     cs, ce = cfg["current_start"], cfg["current_end"]
     ps, pe = cfg["prior_start"],   cfg["prior_end"]
@@ -885,24 +1078,37 @@ def build_insight(scenario: str, persona: str) -> dict:
     conn = get_conn()
     load_data(conn)
 
-    kpis      = compute_kpis(conn, cs, ce, ps, pe)
-    signals   = detect_signals(conn, kpis, pe)
-    drivers   = analyse_drivers(conn, cs, ce, ps, pe)
-    evidence  = build_evidence(conn, cs, ce, ps, pe)
+    with span("pipeline.kpi", scenario=scenario):
+        kpis = compute_kpis(conn, cs, ce, ps, pe)
+        persist_observations(conn, kpis, cs, ce, ps, pe)
+        write_lineage(conn, kpis)
+    with span("pipeline.detect", scenario=scenario):
+        signals = detect_signals(conn, kpis, pe)
+    with span("pipeline.explain", scenario=scenario):
+        drivers = analyse_drivers(conn, cs, ce, ps, pe)
+    with span("pipeline.ground", scenario=scenario):
+        evidence = build_evidence(conn, cs, ce, ps, pe)
     confidence = compute_confidence(conn, drivers, cs, ce)
-    abstention = check_abstention(scenario, conn, cs, ce, drivers, confidence)
+    # Scenario 4 uses the same numbers as revenue decline; RBAC changes the payload, not the math.
+    abstention_scenario = "revenue_decline" if scenario == "role_based_access" else scenario
+    abstention = check_abstention(abstention_scenario, conn, cs, ce, drivers, confidence)
     actions    = [] if abstention else build_actions(drivers, persona)
     narrative  = (
         abstention["message"] if abstention
         else generate_narrative(persona, kpis, drivers, confidence, actions)
     )
 
+    signal_key = "revenue_decline" if scenario == "role_based_access" else scenario
+    signal_id = hashlib.md5(f"{signal_key}-{ce}".encode()).hexdigest()[:12]
     insight_id = hashlib.md5(f"{scenario}-{persona}-{ce}".encode()).hexdigest()[:12]
+    write_audit(conn, persona=persona, resource=f"insight:{insight_id}", action="view",
+                detail=f"scenario={scenario};signal={signal_id}")
 
     conn.close()
 
     result = {
         "insight_id":   insight_id,
+        "signal_id":    signal_id,
         "scenario":     scenario,
         "scenario_label": cfg["label"],
         "persona":      persona,
@@ -919,7 +1125,7 @@ def build_insight(scenario: str, persona: str) -> dict:
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
 
-    return _sanitize(result)
+    return _sanitize(shape_insight(result, persona))
 
 
 def get_kpi_timeseries(kpi_id: str, days: int = 90) -> list[dict]:
@@ -943,6 +1149,10 @@ def get_kpi_timeseries(kpi_id: str, days: int = 90) -> list[dict]:
             v = _kpi_inventory(conn, w_start, w_end)
         elif kpi_id == "customer_complaints":
             v = _kpi_complaints(conn, w_start, w_end)
+        elif kpi_id == "on_time_delivery":
+            v = _kpi_otd(conn, w_start, w_end)
+        elif kpi_id == "marketing_spend":
+            v = _kpi_marketing(conn, w_start, w_end)
         else:
             v = 0.0
         if v > 0:
